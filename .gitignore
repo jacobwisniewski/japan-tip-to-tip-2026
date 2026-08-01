@@ -1,0 +1,21 @@
+node_modules/
+dist/
+.wrangler/
+.DS_Store
+*.log
+.env
+.env.*
+!.env.example
+
+# Local source material and generated working files
+work/
+outputs/
+data/strava/
+data/google-photos/
+data/google-photos-originals/
+data/private/
+public/photos/originals/
+Google Photos/
+Takeout/
+*.zip
+__pycache__/

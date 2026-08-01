@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <title>Japan photo review</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main class="review-shell">
+      <header class="masthead">
+        <div>
+          <p class="kicker">写真選別 · 2026</p>
+          <h1>Japan photo review</h1>
+        </div>
+        <div class="counts" aria-live="polite">
+          <span><b id="reviewed-count">0</b> reviewed</span>
+          <span class="delete-count"><b id="delete-count">0</b> marked to delete</span>
+        </div>
+      </header>
+
+      <nav class="filters" aria-label="Photo filters">
+        <button class="filter active" data-filter="all">All</button>
+        <button class="filter" data-filter="unreviewed">Unreviewed</button>
+        <button class="filter" data-filter="delete">Marked for deletion</button>
+      </nav>
+
+      <section class="viewer" aria-label="Photo being reviewed">
+        <button class="edge previous" id="previous" aria-label="Previous photo">←</button>
+        <figure class="photo-stage">
+          <img id="photo" alt="" />
+          <figcaption>
+            <span id="photo-date">—</span>
+            <span id="position">—</span>
+          </figcaption>
+          <div class="decision-stamp" id="decision-stamp" aria-live="polite"></div>
+        </figure>
+        <button class="edge next" id="next" aria-label="Next photo">→</button>
+      </section>
+
+      <section class="neighbours" id="neighbours" aria-label="Nearby photos in the sequence"></section>
+
+      <footer class="action-bar">
+        <div class="shortcut-note"><kbd>←</kbd><kbd>→</kbd> move</div>
+        <button class="action undo" id="unreviewed"><kbd>U</kbd> Clear label</button>
+        <button class="action keep" id="keep"><kbd>K</kbd> Keep</button>
+        <button class="action delete" id="delete"><kbd>D</kbd> Mark for deletion</button>
+      </footer>
+
+      <div class="loading" id="loading">Preparing the contact sheet…</div>
+      <div class="toast" id="toast" role="status"></div>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,11 @@
+name = "japan-tip-to-tip-2026"
+compatibility_date = "2026-07-31"
+workers_dev = true
+
+[assets]
+directory = "./dist"
+not_found_handling = "single-page-application"
+
+[[routes]]
+pattern = "japan.jacobwisniewski.dev"
+custom_domain = true
