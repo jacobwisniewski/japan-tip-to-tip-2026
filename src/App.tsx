@@ -153,7 +153,17 @@ type PhotoMarkerCluster = {
   id: string;
   anchor: LocatedPhoto;
   photos: LocatedPhoto[];
+  mercatorX: number;
+  mercatorY: number;
 };
+
+function projectMercatorNormalized(lon: number, lat: number): [number, number] {
+  const x = (lon + 180) / 360;
+  const clampedLat = Math.max(-85.051_129, Math.min(85.051_129, lat));
+  const sinLat = Math.sin((clampedLat * Math.PI) / 180);
+  const y = 0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI);
+  return [x, y];
+}
 const elevationPlot = { top: 10, right: 8, bottom: 30, left: 42 };
 
 function hasPhotoLocation(photo: Photo): photo is LocatedPhoto {
@@ -213,22 +223,19 @@ function clusterPhotosByLocation(photos: LocatedPhoto[], radiusM = 20): PhotoMar
       const orderedPhotos = anchor
         ? [anchor, ...clusterPhotos.filter((photo) => photo.id !== anchor.id)]
         : [];
-      return anchor ? [{ id: anchor.id, anchor, photos: orderedPhotos }] : [];
+      if (!anchor) return [];
+      const [mercatorX, mercatorY] = projectMercatorNormalized(anchor.lon, anchor.lat);
+      return [{ id: anchor.id, anchor, photos: orderedPhotos, mercatorX, mercatorY }];
     });
   });
 }
 
-function clusterPhotoMarkersOnScreen(
-  map: MapLibreMap,
+function clusterPhotoMarkersInWorldSpace(
   markers: PhotoMarkerCluster[],
+  zoomBucket: number,
   radiusPx: number,
-  viewportBufferPx = 180,
 ): PhotoMarkerCluster[][] {
-  const canvas = map.getCanvas();
-  const minX = -viewportBufferPx;
-  const minY = -viewportBufferPx;
-  const maxX = canvas.clientWidth + viewportBufferPx;
-  const maxY = canvas.clientHeight + viewportBufferPx;
+  const worldScale = 512 * 2 ** zoomBucket;
   const radiusSquared = radiusPx * radiusPx;
   const cellSize = Math.max(1, radiusPx);
 
@@ -242,11 +249,8 @@ function clusterPhotoMarkersOnScreen(
   const clusters: PhotoMarkerCluster[][] = [];
 
   for (const marker of markers) {
-    const point = map.project([marker.anchor.lon, marker.anchor.lat]);
-    const { x, y } = point;
-    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    if (x < minX || x > maxX || y < minY || y > maxY) continue;
-
+    const x = marker.mercatorX * worldScale;
+    const y = marker.mercatorY * worldScale;
     const cellX = Math.floor(x / cellSize);
     const cellY = Math.floor(y / cellSize);
     let matched: ClusterBucket | undefined;
@@ -280,6 +284,19 @@ function clusterPhotoMarkersOnScreen(
   }
 
   return clusters;
+}
+
+function isMarkerWithinViewport(map: MapLibreMap, lon: number, lat: number, viewportBufferPx = 320): boolean {
+  const canvas = map.getCanvas();
+  const point = map.project([lon, lat]);
+  return (
+    Number.isFinite(point.x) &&
+    Number.isFinite(point.y) &&
+    point.x >= -viewportBufferPx &&
+    point.x <= canvas.clientWidth + viewportBufferPx &&
+    point.y >= -viewportBufferPx &&
+    point.y <= canvas.clientHeight + viewportBufferPx
+  );
 }
 
 function canExpandPhotoCluster(map: MapLibreMap, clusterSize: number): boolean {
@@ -1275,6 +1292,8 @@ export function App() {
     const mountedMarkers = new Map<string, MountedPhotoMarker>();
     const mobileQuery = window.matchMedia('(max-width: 700px)');
     const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let cachedClusterKey = '';
+    let cachedWorldClusters: PhotoMarkerCluster[][] = [];
 
     const clearMountedMarkers = () => {
       for (const mounted of mountedMarkers.values()) {
@@ -1296,17 +1315,30 @@ export function App() {
 
     const reconcileMarkers = () => {
       const zoom = map.getZoom();
-      const visiblePhotoMarkers =
-        zoom >= 7.4 ? photoTierSets.tier2 : zoom >= 6.1 ? photoTierSets.tier1 : photoTierSets.tier0;
+      const tierKey = zoom >= 7.4 ? 2 : zoom >= 6.1 ? 1 : 0;
+      const zoomBucket = Math.floor(zoom * 2) / 2;
       const clusterRadiusPx = mobileQuery.matches ? 40 : 46;
-      const visualClusters = clusterPhotoMarkersOnScreen(map, visiblePhotoMarkers, clusterRadiusPx);
+      const clusterKey = `${tierKey}|${zoomBucket}|${clusterRadiusPx}`;
+
+      if (clusterKey !== cachedClusterKey) {
+        const visiblePhotoMarkers =
+          tierKey === 2 ? photoTierSets.tier2 : tierKey === 1 ? photoTierSets.tier1 : photoTierSets.tier0;
+        cachedWorldClusters = clusterPhotoMarkersInWorldSpace(
+          visiblePhotoMarkers,
+          zoomBucket,
+          clusterRadiusPx,
+        );
+        cachedClusterKey = clusterKey;
+      }
+
+      const cullOffscreen = cachedWorldClusters.length > 60;
       const activeDayDate = selectedDayDateRef.current;
       const highlightedPhotoId = highlightedPhotoIdRef.current;
 
       const nextKeys = new Set<string>();
       const nextPhotoElements = new Map<string, HTMLButtonElement>();
 
-      for (const visualCluster of visualClusters) {
+      for (const visualCluster of cachedWorldClusters) {
         const orderedVisualCluster = activeDayDate
           ? [
               ...visualCluster.filter((cluster) => cluster.anchor.capture_date === activeDayDate),
@@ -1317,6 +1349,7 @@ export function App() {
         if (!frontLocation) continue;
 
         const photo = frontLocation.anchor;
+        if (cullOffscreen && !isMarkerWithinViewport(map, photo.lon, photo.lat)) continue;
         const photoIds = orderedVisualCluster.flatMap((cluster) =>
           cluster.photos.map((clusterPhoto) => clusterPhoto.id),
         );
