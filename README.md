@@ -7,7 +7,7 @@ npm install
 npm run dev
 ```
 
-Source recordings and original photos stay private; the public route and optimized images are committed. Deploys to [japan.jacobwisniewski.dev](https://japan.jacobwisniewski.dev).
+Source recordings and original photos stay private; the public route and optimized images are committed. Deploys to [japan.jacobwis.com](https://japan.jacobwis.com).
 
 ## Google Analytics
 

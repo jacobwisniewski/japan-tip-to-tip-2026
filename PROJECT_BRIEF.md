@@ -2,7 +2,7 @@
 
 ## Journey scope
 
-Jacob cycled Japan from Cape Sata in Kyushu to Cape Soya in Hokkaido during May and June 2026. The recorded experience contains 31 Strava activities over the journey, including short approach, night, and aftermath rides. The application is deployed independently at `japan.jacobwisniewski.dev`.
+Jacob cycled Japan from Cape Sata in Kyushu to Cape Soya in Hokkaido during May and June 2026. The recorded experience contains 31 Strava activities over the journey, including short approach, night, and aftermath rides. The application is deployed independently at `japan.jacobwis.com`.
 
 ## Visual direction
 

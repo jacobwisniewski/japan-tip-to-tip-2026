@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://japan.jacobwisniewski.dev/sitemap.xml
+Sitemap: https://japan.jacobwis.com/sitemap.xml
