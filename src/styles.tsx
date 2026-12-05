@@ -1,11 +1,17 @@
 import { Drawer } from '@base-ui/react/drawer';
 import { createGlobalStyle, css, styled } from 'styled-components';
 
-const glass = css`
+const panelSurface = css`
+  background: rgb(240 234 220 / 0.97);
+  border-top: 1px solid rgb(44 42 38 / 0.28);
+  box-shadow: 0 22px 60px rgb(28 27 24 / 0.22);
+`;
+
+const storyGlass = css`
   background: rgb(240 234 220 / 0.94);
   border-top: 1px solid rgb(44 42 38 / 0.28);
   box-shadow: 0 22px 60px rgb(28 27 24 / 0.22);
-  backdrop-filter: blur(18px) saturate(0.7);
+  backdrop-filter: blur(8px);
 `;
 
 export const GlobalStyle = createGlobalStyle`
@@ -37,7 +43,16 @@ export const GlobalStyle = createGlobalStyle`
     background: transparent;
     cursor: pointer;
     opacity: .84 !important;
+    contain: layout style;
     transition: opacity 180ms ease;
+  }
+  .trail-photo-marker-stack {
+    position: relative;
+    display: block;
+    width: 100%;
+    height: 100%;
+    transform-origin: center bottom;
+    transition: transform 200ms cubic-bezier(.16, 1, .3, 1);
   }
   .trail-photo-marker-frame {
     position: absolute;
@@ -105,17 +120,17 @@ export const GlobalStyle = createGlobalStyle`
     transform: translate(-5px, -8px);
   }
   .trail-photo-marker:focus-visible { outline: 2px solid #f4eedc; outline-offset: 7px; }
-  .trail-photo-marker[data-selected='true'] { width: 2.55rem; height: 2.55rem; opacity: 1 !important; }
-  .trail-photo-marker[data-selected='true'] .trail-photo-marker-frame { border-width: 3px; }
+  .trail-photo-marker[data-selected='true'] { opacity: 1 !important; }
+  .trail-photo-marker[data-selected='true'] .trail-photo-marker-stack { transform: scale(1.42); }
+  .trail-photo-marker[data-selected='true'] .trail-photo-marker-frame { border-width: 2px; }
   .trail-photo-marker[data-highlighted='true'] {
     z-index: 8;
-    width: 3.15rem;
-    height: 3.15rem;
     opacity: 1 !important;
   }
+  .trail-photo-marker[data-highlighted='true'] .trail-photo-marker-stack { transform: scale(1.75); }
   .trail-photo-marker[data-highlighted='true'] .trail-photo-marker-frame:first-child {
     border-color: var(--ember);
-    box-shadow: 0 0 0 4px rgb(255 106 42 / .34), 0 12px 30px rgb(11 15 11 / .58);
+    box-shadow: 0 0 0 3px rgb(255 106 42 / .34), 0 10px 24px rgb(11 15 11 / .54);
   }
   .trail-photo-marker[data-highlighted='true'] img { filter: saturate(1.12) contrast(1.04); }
   .trail-photo-marker[hidden] { display: none; }
@@ -154,8 +169,8 @@ export const GlobalStyle = createGlobalStyle`
 
   @media (max-width: 700px) {
     .trail-photo-marker { width: 1.65rem; height: 1.65rem; }
-    .trail-photo-marker[data-selected='true'] { width: 2.25rem; height: 2.25rem; }
-    .trail-photo-marker[data-highlighted='true'] { width: 2.8rem; height: 2.8rem; }
+    .trail-photo-marker[data-selected='true'] .trail-photo-marker-stack { transform: scale(1.36); }
+    .trail-photo-marker[data-highlighted='true'] .trail-photo-marker-stack { transform: scale(1.7); }
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -197,17 +212,8 @@ export const MapCanvas = styled.div`
   background: #d7ddd0;
 `;
 
-export const PaperGrain = styled.div`
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: 0.15;
-  mix-blend-mode: soft-light;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='4' stitchTiles='stitchTiles'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.3'/%3E%3C/svg%3E");
-`;
-
 export const StoryPanel = styled.aside`
-  ${glass}
+  ${storyGlass}
   position: absolute;
   z-index: 3;
   left: clamp(1rem, 4vw, 4rem);
@@ -287,8 +293,8 @@ export const MapTools = styled.nav`
     border: 1px solid rgb(238 233 217 / 0.46);
     padding: 0.62rem 0.85rem;
     color: #f1eddf;
-    background: rgb(24 30 22 / 0.58);
-    backdrop-filter: blur(12px);
+    background: rgb(24 30 22 / 0.66);
+    backdrop-filter: blur(8px);
     cursor: pointer;
     transition:
       background 250ms ease,
@@ -333,7 +339,7 @@ export const DrawerViewport = styled(Drawer.Viewport)`
 `;
 
 export const DrawerPopup = styled(Drawer.Popup)`
-  ${glass}
+  ${panelSurface}
   position: absolute;
   top: 0;
   right: 0;
@@ -448,8 +454,7 @@ export const CloseButton = styled(Drawer.Close)`
   border: 1px solid rgb(33 31 24 / 0.2);
   border-radius: 50%;
   color: var(--ink);
-  background: rgb(238 233 217 / 0.94);
-  backdrop-filter: blur(12px);
+  background: rgb(238 233 217 / 0.96);
   cursor: pointer;
   &:hover {
     background: rgb(33 31 24 / 0.07);
@@ -470,13 +475,16 @@ export const DrawerNavigation = styled.nav<{ $collapsed: boolean }>`
   grid-template-columns: 1fr 1fr;
   padding: 0.7rem 0.8rem calc(0.7rem + env(safe-area-inset-bottom));
   border-top: 1px solid rgb(33 31 24 / 0.2);
-  background: rgb(238 233 217 / 0.96);
+  background: rgb(238 233 217 / 0.98);
   box-shadow: 0 -12px 30px rgb(21 28 18 / 0.1);
-  backdrop-filter: blur(16px);
-  transition: bottom 420ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition: transform 420ms cubic-bezier(0.16, 1, 0.3, 1);
 
   @media (max-width: 700px) {
-    bottom: ${({ $collapsed }) => ($collapsed ? 'calc(100% - 13.5rem)' : '0')};
+    top: 0;
+    bottom: auto;
+    transform: translateY(
+      ${({ $collapsed }) => ($collapsed ? 'calc(13.5rem - 100%)' : 'calc(min(76dvh, 46rem) - 100%)')}
+    );
   }
 `;
 
@@ -594,11 +602,9 @@ export const ChartFrame = styled.div`
   }
 `;
 
-export const ChartTooltip = styled.output<{ $x: number; $y: number }>`
+export const ChartTooltip = styled.output`
   position: absolute;
   z-index: 2;
-  left: ${({ $x }) => `${$x}%`};
-  top: ${({ $y }) => `${$y}%`};
   min-width: 5.3rem;
   padding: 0.38rem 0.48rem;
   color: #fff8e9;

@@ -1,14 +1,14 @@
 import { Drawer } from '@base-ui/react/drawer';
-import maplibregl, {
-  type ExpressionSpecification,
-  type Map as MapLibreMap,
-  type Marker as MapLibreMarker,
-  type StyleSpecification,
+import * as maplibregl from 'maplibre-gl';
+import type {
+  ExpressionSpecification,
+  Map as MapLibreMap,
+  Marker as MapLibreMarker,
+  StyleSpecification,
 } from 'maplibre-gl';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { FeatureCollection, MultiLineString } from 'geojson';
-import Lightbox, { type Slide } from 'yet-another-react-lightbox';
-import 'yet-another-react-lightbox/styles.css';
+import type { Slide } from 'yet-another-react-lightbox';
 import {
   type Activity,
   type Photo,
@@ -40,7 +40,6 @@ import {
   MapCanvas,
   MapTools,
   OverviewTitle,
-  PaperGrain,
   PhotoGallery,
   PhotoGalleryThumb,
   PhotoSection,
@@ -49,6 +48,15 @@ import {
   Stats,
   StoryPanel,
 } from './styles';
+
+maplibregl.setWorkerUrl('/maplibre-gl-worker.js');
+
+const LazyLightbox = lazy(async () => {
+  await import('yet-another-react-lightbox/styles.css');
+  return import('yet-another-react-lightbox');
+});
+
+const MAXIMUM_CLUSTER_EXPANSION_ZOOM = 12;
 
 const terrainStyle: StyleSpecification = {
   version: 8,
@@ -214,25 +222,68 @@ function clusterPhotoMarkersOnScreen(
   map: MapLibreMap,
   markers: PhotoMarkerCluster[],
   radiusPx: number,
+  viewportBufferPx = 180,
 ): PhotoMarkerCluster[][] {
-  const projected = new Map(
-    markers.map((marker) => [marker.id, map.project([marker.anchor.lon, marker.anchor.lat])]),
-  );
+  const canvas = map.getCanvas();
+  const minX = -viewportBufferPx;
+  const minY = -viewportBufferPx;
+  const maxX = canvas.clientWidth + viewportBufferPx;
+  const maxY = canvas.clientHeight + viewportBufferPx;
+  const radiusSquared = radiusPx * radiusPx;
+  const cellSize = Math.max(1, radiusPx);
+
+  type ClusterBucket = {
+    x: number;
+    y: number;
+    items: PhotoMarkerCluster[];
+  };
+
+  const grid = new Map<string, ClusterBucket[]>();
   const clusters: PhotoMarkerCluster[][] = [];
 
   for (const marker of markers) {
-    const point = projected.get(marker.id);
-    if (!point) continue;
-    const cluster = clusters.find((candidate) => {
-      const anchor = candidate[0];
-      const anchorPoint = anchor ? projected.get(anchor.id) : undefined;
-      return anchorPoint ? point.dist(anchorPoint) <= radiusPx : false;
-    });
-    if (cluster) cluster.push(marker);
-    else clusters.push([marker]);
+    const point = map.project([marker.anchor.lon, marker.anchor.lat]);
+    const { x, y } = point;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    if (x < minX || x > maxX || y < minY || y > maxY) continue;
+
+    const cellX = Math.floor(x / cellSize);
+    const cellY = Math.floor(y / cellSize);
+    let matched: ClusterBucket | undefined;
+
+    for (let dx = -1; dx <= 1 && !matched; dx += 1) {
+      for (let dy = -1; dy <= 1 && !matched; dy += 1) {
+        const candidates = grid.get(`${cellX + dx}:${cellY + dy}`);
+        if (!candidates) continue;
+        for (const candidate of candidates) {
+          const deltaX = x - candidate.x;
+          const deltaY = y - candidate.y;
+          if (deltaX * deltaX + deltaY * deltaY <= radiusSquared) {
+            matched = candidate;
+            break;
+          }
+        }
+      }
+    }
+
+    if (matched) {
+      matched.items.push(marker);
+    } else {
+      const items = [marker];
+      const bucket: ClusterBucket = { x, y, items };
+      const cellKey = `${cellX}:${cellY}`;
+      const cell = grid.get(cellKey);
+      if (cell) cell.push(bucket);
+      else grid.set(cellKey, [bucket]);
+      clusters.push(items);
+    }
   }
 
   return clusters;
+}
+
+function canExpandPhotoCluster(map: MapLibreMap, clusterSize: number): boolean {
+  return clusterSize > 1 && map.getZoom() < MAXIMUM_CLUSTER_EXPANSION_ZOOM - 0.15;
 }
 
 function photoClusterExpansionCamera(
@@ -240,9 +291,8 @@ function photoClusterExpansionCamera(
   cluster: PhotoMarkerCluster[],
   radiusPx: number,
 ): { center: [number, number]; zoom: number } | null {
-  const maximumExpansionZoom = 12;
   const currentZoom = map.getZoom();
-  if (currentZoom >= maximumExpansionZoom - 0.15) return null;
+  if (currentZoom >= MAXIMUM_CLUSTER_EXPANSION_ZOOM - 0.15) return null;
 
   const projected = cluster.map((marker) => map.project([marker.anchor.lon, marker.anchor.lat]));
   let minimumDistancePx = Number.POSITIVE_INFINITY;
@@ -252,7 +302,7 @@ function photoClusterExpansionCamera(
     }
   }
   const requiredZoomDelta = Math.max(0.85, Math.log2((radiusPx + 10) / Math.max(1, minimumDistancePx)) + 0.2);
-  const zoom = Math.min(maximumExpansionZoom, currentZoom + Math.min(2.25, requiredZoomDelta));
+  const zoom = Math.min(MAXIMUM_CLUSTER_EXPANSION_ZOOM, currentZoom + Math.min(2.25, requiredZoomDelta));
   if (zoom <= currentZoom + 0.15) return null;
 
   const coordinates = cluster.map((marker): [number, number] => [marker.anchor.lon, marker.anchor.lat]);
@@ -298,7 +348,18 @@ function useMobileDrawer() {
 }
 
 function publicGeoJson(route: RecordedRoute): FeatureCollection<MultiLineString> {
-  return { type: 'FeatureCollection', features: route.features };
+  return {
+    type: 'FeatureCollection',
+    features: route.features.map((feature) => ({
+      type: 'Feature',
+      id: feature.id,
+      properties: {
+        activity_id: feature.properties.activity_id,
+        date: feature.properties.date,
+      },
+      geometry: feature.geometry,
+    })),
+  };
 }
 
 function addRecordedRoute(map: MapLibreMap, route: RecordedRoute) {
@@ -310,9 +371,8 @@ function addRecordedRoute(map: MapLibreMap, route: RecordedRoute) {
     layout: { 'line-cap': 'round', 'line-join': 'round' },
     paint: {
       'line-color': '#2b160e',
-      'line-width': ['interpolate', ['linear'], ['zoom'], 4, 4, 10, 8.6],
-      'line-opacity': 0.58,
-      'line-blur': 2.4,
+      'line-width': ['interpolate', ['linear'], ['zoom'], 4, 4, 10, 8.2],
+      'line-opacity': 0.52,
     },
   });
   map.addLayer({
@@ -383,7 +443,7 @@ function setSelectedRoute(map: MapLibreMap, activityId: string | null, selectedD
   const lineOpacity: ExpressionSpecification | number = hasSelection ? ['case', selected, 1, 0.7] : 0.98;
   const shadowOpacity: ExpressionSpecification | number = hasSelection
     ? ['case', selected, 0.42, 0.22]
-    : 0.58;
+    : 0.52;
   const lineWidth: ExpressionSpecification = hasSelection
     ? [
         'interpolate',
@@ -422,13 +482,8 @@ function focusActivity(map: MapLibreMap, route: RecordedRoute, activityId: strin
 }
 
 function focusWholeRoute(map: MapLibreMap, route: RecordedRoute, isMobile: boolean, animate = true) {
-  const points = route.features.flatMap((feature) => feature.geometry.coordinates.flat());
-  const firstPoint = points[0];
-  if (!firstPoint) return;
-  const bounds = points.reduce(
-    (result, coordinate) => result.extend(coordinate),
-    new maplibregl.LngLatBounds(firstPoint, firstPoint),
-  );
+  const [minLon, minLat, maxLon, maxLat] = route.metadata.bbox;
+  const bounds = new maplibregl.LngLatBounds([minLon, minLat], [maxLon, maxLat]);
   const desktopLeftPadding = Math.min(560, Math.round(window.innerWidth * 0.48));
   map.fitBounds(bounds, {
     padding: isMobile
@@ -470,6 +525,7 @@ function ElevationChart({
   const gradientId = useId().replaceAll(':', '');
   const profile = activity.elevation_profile;
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const frameBoundsRef = useRef<DOMRect | null>(null);
   const width = 360;
   const height = 164;
 
@@ -518,8 +574,12 @@ function ElevationChart({
   return (
     <>
       <ChartFrame
+        onPointerEnter={(event) => {
+          frameBoundsRef.current = event.currentTarget.getBoundingClientRect();
+        }}
         onPointerMove={(event) => {
-          const bounds = event.currentTarget.getBoundingClientRect();
+          const bounds = frameBoundsRef.current ?? event.currentTarget.getBoundingClientRect();
+          frameBoundsRef.current = bounds;
           const svgX = ((event.clientX - bounds.left) / bounds.width) * width;
           const progress = Math.max(
             0,
@@ -533,6 +593,7 @@ function ElevationChart({
           }
         }}
         onPointerLeave={() => {
+          frameBoundsRef.current = null;
           setHoveredIndex(null);
           onLocationChange(null);
         }}
@@ -664,8 +725,10 @@ function ElevationChart({
         </svg>
         {displayIndex !== null && profile[displayIndex] && drawing.coordinates[displayIndex] && (
           <ChartTooltip
-            $x={(drawing.coordinates[displayIndex][0] / width) * 100}
-            $y={(drawing.coordinates[displayIndex][1] / height) * 100}
+            style={{
+              left: `${(drawing.coordinates[displayIndex][0] / width) * 100}%`,
+              top: `${(drawing.coordinates[displayIndex][1] / height) * 100}%`,
+            }}
           >
             <strong>{numberFormat.format(profile[displayIndex][1])} m</strong>
             {decimalFormat.format(profile[displayIndex][0])} km
@@ -691,14 +754,21 @@ function DayPhotos({
 }) {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const activePhoto = activeIndex === null ? null : journeyPhotos[activeIndex];
+  const journeyIndexById = useMemo(
+    () => new Map(journeyPhotos.map((photo, index) => [photo.id, index] as const)),
+    [journeyPhotos],
+  );
+  const isLightboxOpen = activeIndex !== null;
   const slides = useMemo<Slide[]>(
     () =>
-      journeyPhotos.map((photo, index) => ({
-        src: photo.spotlight_path,
-        alt: `Japan ride on ${photo.capture_date}, journey photo ${index + 1} of ${journeyPhotos.length}`,
-        ...(photo.width && photo.height ? { width: photo.width, height: photo.height } : {}),
-      })),
-    [journeyPhotos],
+      isLightboxOpen
+        ? journeyPhotos.map((photo, index) => ({
+            src: photo.spotlight_path,
+            alt: `Japan ride on ${photo.capture_date}, journey photo ${index + 1} of ${journeyPhotos.length}`,
+            ...(photo.width && photo.height ? { width: photo.width, height: photo.height } : {}),
+          }))
+        : [],
+    [isLightboxOpen, journeyPhotos],
   );
   const activeDayPosition = useMemo(() => {
     if (!activePhoto) return null;
@@ -711,9 +781,9 @@ function DayPhotos({
 
   useEffect(() => {
     if (!spotlightPhotoId) return;
-    const index = journeyPhotos.findIndex((photo) => photo.id === spotlightPhotoId);
-    if (index >= 0) setActiveIndex(index);
-  }, [journeyPhotos, spotlightPhotoId]);
+    const index = journeyIndexById.get(spotlightPhotoId);
+    if (index !== undefined) setActiveIndex(index);
+  }, [journeyIndexById, spotlightPhotoId]);
 
   if (!photos.length) return <EmptyAlbum>No photos matched this day.</EmptyAlbum>;
 
@@ -726,8 +796,8 @@ function DayPhotos({
             type="button"
             aria-label={`Open photo ${index + 1} of ${photos.length} full screen`}
             onClick={() => {
-              const journeyIndex = journeyPhotos.findIndex((item) => item.id === photo.id);
-              if (journeyIndex >= 0) setActiveIndex(journeyIndex);
+              const journeyIndex = journeyIndexById.get(photo.id);
+              if (journeyIndex !== undefined) setActiveIndex(journeyIndex);
             }}
             onPointerEnter={() => onPhotoHighlightChange(photo)}
             onFocus={() => onPhotoHighlightChange(photo)}
@@ -738,48 +808,52 @@ function DayPhotos({
         ))}
       </PhotoGallery>
 
-      <Lightbox
-        open={activePhoto !== null}
-        close={() => {
-          setActiveIndex(null);
-          onSpotlightClose();
-        }}
-        index={activeIndex ?? 0}
-        slides={slides}
-        on={{ view: ({ index }) => setActiveIndex(index) }}
-        carousel={{
-          finite: true,
-          preload: Math.min(4, Math.max(1, journeyPhotos.length - 1)),
-          padding: '4%',
-          spacing: '12%',
-          imageFit: 'contain',
-        }}
-        controller={{ closeOnBackdropClick: true, closeOnEscape: true }}
-        animation={{
-          fade: 220,
-          swipe: 350,
-          navigation: 260,
-          easing: {
-            fade: 'ease-out',
-            swipe: 'cubic-bezier(0.16, 1, 0.3, 1)',
-            navigation: 'cubic-bezier(0.16, 1, 0.3, 1)',
-          },
-        }}
-        className="japan-lightbox"
-        labels={{ Next: 'Next photo', Previous: 'Previous photo', Close: 'Close photo viewer' }}
-        render={{
-          controls: () =>
-            activePhoto && activeIndex !== null && activeDayPosition ? (
-              <LightboxMeta>
-                <span>{dateFormat.format(new Date(`${activePhoto.capture_date}T12:00:00+12:00`))}</span>
-                <LightboxCounter>
-                  {String(activeDayPosition.index + 1).padStart(2, '0')} /{' '}
-                  {String(activeDayPosition.count).padStart(2, '0')}
-                </LightboxCounter>
-              </LightboxMeta>
-            ) : null,
-        }}
-      />
+      {activePhoto && (
+        <Suspense fallback={null}>
+          <LazyLightbox
+            open
+            close={() => {
+              setActiveIndex(null);
+              onSpotlightClose();
+            }}
+            index={activeIndex ?? 0}
+            slides={slides}
+            on={{ view: ({ index }) => setActiveIndex(index) }}
+            carousel={{
+              finite: true,
+              preload: Math.min(4, Math.max(1, journeyPhotos.length - 1)),
+              padding: '4%',
+              spacing: '12%',
+              imageFit: 'contain',
+            }}
+            controller={{ closeOnBackdropClick: true, closeOnEscape: true }}
+            animation={{
+              fade: 220,
+              swipe: 350,
+              navigation: 260,
+              easing: {
+                fade: 'ease-out',
+                swipe: 'cubic-bezier(0.16, 1, 0.3, 1)',
+                navigation: 'cubic-bezier(0.16, 1, 0.3, 1)',
+              },
+            }}
+            className="japan-lightbox"
+            labels={{ Next: 'Next photo', Previous: 'Previous photo', Close: 'Close photo viewer' }}
+            render={{
+              controls: () =>
+                activePhoto && activeIndex !== null && activeDayPosition ? (
+                  <LightboxMeta>
+                    <span>{dateFormat.format(new Date(`${activePhoto.capture_date}T12:00:00+12:00`))}</span>
+                    <LightboxCounter>
+                      {String(activeDayPosition.index + 1).padStart(2, '0')} /{' '}
+                      {String(activeDayPosition.count).padStart(2, '0')}
+                    </LightboxCounter>
+                  </LightboxMeta>
+                ) : null,
+            }}
+          />
+        </Suspense>
+      )}
     </>
   );
 }
@@ -959,7 +1033,10 @@ export function App() {
   const selectedActivityRef = useRef<Activity | null>(null);
   const selectedDayDateRef = useRef<string | null>(null);
   const highlightedPhotoIdRef = useRef<string | null>(null);
-  const [photoMarkerElements] = useState(() => new Map<string, HTMLButtonElement>());
+  const photoMarkerElementsRef = useRef(new Map<string, HTMLButtonElement>());
+  const reconcileMarkersRef = useRef<(() => void) | null>(null);
+  const elevationFrameRef = useRef<number | null>(null);
+  const pendingElevationRef = useRef<[number, number] | null>(null);
   const closeActivityRef = useRef<() => void>(() => undefined);
   const openActivityRef = useRef<(activity: Activity) => void>(() => undefined);
   const openRestDayRef = useRef<(restDay: RestDay) => void>(() => undefined);
@@ -978,13 +1055,31 @@ export function App() {
   useEffect(() => {
     selectedActivityRef.current = selectedActivity;
     selectedDayDateRef.current = selectedDayDate;
+    reconcileMarkersRef.current?.();
   }, [selectedActivity, selectedDayDate]);
+
+  useEffect(
+    () => () => {
+      if (elevationFrameRef.current !== null) window.cancelAnimationFrame(elevationFrameRef.current);
+    },
+    [],
+  );
+
+  const scheduleElevationLocation = useCallback((coordinate: [number, number] | null) => {
+    pendingElevationRef.current = coordinate;
+    if (elevationFrameRef.current !== null) return;
+    elevationFrameRef.current = window.requestAnimationFrame(() => {
+      elevationFrameRef.current = null;
+      const map = mapRef.current;
+      if (map) setElevationLocation(map, pendingElevationRef.current);
+    });
+  }, []);
 
   const setHighlightedPhotoMarker = (photoId: string | null) => {
     const previousElement = highlightedPhotoIdRef.current
-      ? photoMarkerElements.get(highlightedPhotoIdRef.current)
+      ? photoMarkerElementsRef.current.get(highlightedPhotoIdRef.current)
       : undefined;
-    const nextElement = photoId ? photoMarkerElements.get(photoId) : undefined;
+    const nextElement = photoId ? photoMarkerElementsRef.current.get(photoId) : undefined;
     highlightedPhotoIdRef.current = photoId;
     if (previousElement && previousElement !== nextElement) previousElement.dataset.highlighted = 'false';
     if (nextElement) nextElement.dataset.highlighted = 'true';
@@ -1053,23 +1148,30 @@ export function App() {
 
   useEffect(() => {
     if (!mapContainer.current || mapRef.current) return;
+    let active = true;
+    const dataPromise = Promise.allSettled([
+      fetchAndParse('/data/recorded-route.geojson', recordedRouteSchema),
+      fetchAndParse('/data/photos.json', photoManifestSchema),
+    ]);
+
     const map = new maplibregl.Map({
       container: mapContainer.current,
       style: terrainStyle,
       ...japanView,
       attributionControl: false,
       maxPitch: 76,
-      renderWorldCopies: window.matchMedia('(max-width: 700px)').matches,
+      renderWorldCopies: false,
+      fadeDuration: 150,
+      maxTileCacheSize: 200,
+      cancelPendingTileRequestsWhileZooming: true,
     });
     mapRef.current = map;
     map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
 
     map.once('style.load', async () => {
       map.setTerrain({ source: 'dem', exaggeration: 1.55 });
-      const [recordedResult, photoResult] = await Promise.allSettled([
-        fetchAndParse('/data/recorded-route.geojson', recordedRouteSchema),
-        fetchAndParse('/data/photos.json', photoManifestSchema),
-      ]);
+      const [recordedResult, photoResult] = await dataPromise;
+      if (!active) return;
 
       if (photoResult.status === 'fulfilled') setPhotos(photoResult.value.media);
 
@@ -1133,18 +1235,16 @@ export function App() {
     });
 
     return () => {
+      active = false;
       map.remove();
       mapRef.current = null;
       routeRef.current = null;
     };
   }, [activitiesByDate]);
 
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !mapReady || !photos.length) return;
-    const located = photos.filter(hasPhotoLocation);
-    const photoClusters = clusterPhotosByLocation(located);
-    const markerElements = photoMarkerElements;
+  const photoTierSets = useMemo(() => {
+    if (!photos.length) return null;
+    const photoClusters = clusterPhotosByLocation(photos.filter(hasPhotoLocation));
     const clustersByDate = new Map<string, PhotoMarkerCluster[]>();
     for (const cluster of photoClusters) {
       const dayClusters = clustersByDate.get(cluster.anchor.capture_date) ?? [];
@@ -1157,16 +1257,31 @@ export function App() {
         densityTiers.set(clusterId, tier);
       }
     }
-    const markerClusters = photoClusters;
+    const tier0 = photoClusters.filter((cluster) => (densityTiers.get(cluster.id) ?? 2) === 0);
+    const tier1 = photoClusters.filter((cluster) => (densityTiers.get(cluster.id) ?? 2) <= 1);
+    return { tier0, tier1, tier2: photoClusters };
+  }, [photos]);
 
-    let renderedMarkers: Array<{ marker: MapLibreMarker; photoIds: string[] }> = [];
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !photoTierSets) return;
 
-    const clearRenderedMarkers = () => {
-      for (const { marker, photoIds } of renderedMarkers) {
-        marker.remove();
-        for (const photoId of photoIds) markerElements.delete(photoId);
+    type MountedPhotoMarker = {
+      marker: MapLibreMarker;
+      element: HTMLButtonElement;
+      onClick: (event: MouseEvent) => void;
+    };
+
+    const mountedMarkers = new Map<string, MountedPhotoMarker>();
+    const mobileQuery = window.matchMedia('(max-width: 700px)');
+    const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+    const clearMountedMarkers = () => {
+      for (const mounted of mountedMarkers.values()) {
+        mounted.marker.remove();
       }
-      renderedMarkers = [];
+      mountedMarkers.clear();
+      photoMarkerElementsRef.current.clear();
     };
 
     const openPhoto = (photo: LocatedPhoto) => {
@@ -1179,47 +1294,79 @@ export function App() {
       setSpotlightPhotoId(photo.id);
     };
 
-    const renderMarkers = () => {
-      clearRenderedMarkers();
+    const reconcileMarkers = () => {
       const zoom = map.getZoom();
-      const maximumTier = zoom >= 7.4 ? 2 : zoom >= 6.1 ? 1 : 0;
-
-      const visiblePhotoMarkers = markerClusters.filter(
-        (cluster) => (densityTiers.get(cluster.id) ?? 2) <= maximumTier,
-      );
-      const clusterRadiusPx = window.matchMedia('(max-width: 700px)').matches ? 40 : 46;
+      const visiblePhotoMarkers =
+        zoom >= 7.4 ? photoTierSets.tier2 : zoom >= 6.1 ? photoTierSets.tier1 : photoTierSets.tier0;
+      const clusterRadiusPx = mobileQuery.matches ? 40 : 46;
       const visualClusters = clusterPhotoMarkersOnScreen(map, visiblePhotoMarkers, clusterRadiusPx);
+      const activeDayDate = selectedDayDateRef.current;
+      const highlightedPhotoId = highlightedPhotoIdRef.current;
 
-      renderedMarkers = visualClusters.flatMap((visualCluster) => {
-        const orderedVisualCluster = selectedDayDate
+      const nextKeys = new Set<string>();
+      const nextPhotoElements = new Map<string, HTMLButtonElement>();
+
+      for (const visualCluster of visualClusters) {
+        const orderedVisualCluster = activeDayDate
           ? [
-              ...visualCluster.filter((cluster) => cluster.anchor.capture_date === selectedDayDate),
-              ...visualCluster.filter((cluster) => cluster.anchor.capture_date !== selectedDayDate),
+              ...visualCluster.filter((cluster) => cluster.anchor.capture_date === activeDayDate),
+              ...visualCluster.filter((cluster) => cluster.anchor.capture_date !== activeDayDate),
             ]
           : visualCluster;
         const frontLocation = orderedVisualCluster[0];
-        if (!frontLocation) return [];
+        if (!frontLocation) continue;
+
         const photo = frontLocation.anchor;
         const photoIds = orderedVisualCluster.flatMap((cluster) =>
           cluster.photos.map((clusterPhoto) => clusterPhoto.id),
         );
-        const expansionCamera =
-          orderedVisualCluster.length > 1
-            ? photoClusterExpansionCamera(map, orderedVisualCluster, clusterRadiusPx)
-            : null;
-        const markerKind = expansionCamera ? 'cluster' : photoIds.length > 1 ? 'set' : 'photo';
+        const expandable = canExpandPhotoCluster(map, orderedVisualCluster.length);
+        const markerKind = expandable ? 'cluster' : photoIds.length > 1 ? 'set' : 'photo';
         const isCurrentDay = orderedVisualCluster.some(
-          (cluster) => cluster.anchor.capture_date === selectedDayDate,
+          (cluster) => cluster.anchor.capture_date === activeDayDate,
         );
+        const displayedLocations =
+          markerKind === 'cluster' ? orderedVisualCluster.slice(0, 3) : [frontLocation];
+        const renderKey = `${frontLocation.id}|${markerKind}|${displayedLocations.map((location) => location.id).join(',')}|${photoIds.length}`;
+        nextKeys.add(renderKey);
+
+        const handleClick = (event: MouseEvent) => {
+          event.stopPropagation();
+          if (expandable) {
+            const expansionCamera = photoClusterExpansionCamera(map, orderedVisualCluster, clusterRadiusPx);
+            if (expansionCamera !== null) {
+              map.easeTo({
+                center: expansionCamera.center,
+                zoom: expansionCamera.zoom,
+                duration: reducedMotionQuery.matches ? 0 : 700,
+              });
+              return;
+            }
+          }
+          openPhoto(photo);
+        };
+
+        const existing = mountedMarkers.get(renderKey);
+        if (existing) {
+          existing.element.dataset.selected = String(isCurrentDay);
+          existing.element.dataset.selectionActive = String(activeDayDate !== null);
+          existing.element.dataset.highlighted = String(
+            highlightedPhotoId !== null && photoIds.includes(highlightedPhotoId),
+          );
+          existing.onClick = handleClick;
+          for (const photoId of photoIds) nextPhotoElements.set(photoId, existing.element);
+          continue;
+        }
+
         const element = document.createElement('button');
         element.type = 'button';
         element.className = 'trail-photo-marker';
         element.dataset.selected = String(isCurrentDay);
-        element.dataset.selectionActive = String(selectedDayDate !== null);
+        element.dataset.selectionActive = String(activeDayDate !== null);
         element.dataset.markerKind = markerKind;
-        element.dataset.highlighted = String(photoIds.includes(highlightedPhotoIdRef.current ?? ''));
-        const displayedLocations =
-          markerKind === 'cluster' ? orderedVisualCluster.slice(0, 3) : [frontLocation];
+        element.dataset.highlighted = String(
+          highlightedPhotoId !== null && photoIds.includes(highlightedPhotoId),
+        );
         element.dataset.stackSize = String(displayedLocations.length);
         element.setAttribute(
           'aria-label',
@@ -1230,6 +1377,8 @@ export function App() {
               : `Open photo from this location on ${photo.capture_date}`,
         );
 
+        const stack = document.createElement('span');
+        stack.className = 'trail-photo-marker-stack';
         for (const [stackIndex, location] of displayedLocations.entries()) {
           const frame = document.createElement('span');
           frame.className = 'trail-photo-marker-frame';
@@ -1240,54 +1389,57 @@ export function App() {
           image.loading = 'lazy';
           image.decoding = 'async';
           frame.append(image);
-          element.append(frame);
+          stack.append(frame);
         }
         if (markerKind === 'set') {
           const signifier = document.createElement('span');
           signifier.className = 'trail-photo-marker-photo-count';
           signifier.setAttribute('aria-hidden', 'true');
           signifier.textContent = String(photoIds.length);
-          element.append(signifier);
+          stack.append(signifier);
         }
+        element.append(stack);
 
-        // oxlint-disable-next-line unicorn/prefer-add-event-listener -- each disposable marker owns one handler
-        element.onclick = (event) => {
-          event.stopPropagation();
-          if (expansionCamera !== null) {
-            map.easeTo({
-              center: expansionCamera.center,
-              zoom: expansionCamera.zoom,
-              duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 700,
-            });
-            return;
-          }
-          openPhoto(photo);
-        };
-
-        const marker = new maplibregl.Marker({
+        const mounted: MountedPhotoMarker = {
+          marker: new maplibregl.Marker({
+            element,
+            anchor: 'bottom',
+            pitchAlignment: 'viewport',
+            rotationAlignment: 'viewport',
+            subpixelPositioning: true,
+          })
+            .setLngLat([photo.lon, photo.lat])
+            .addTo(map),
           element,
-          anchor: 'bottom',
-          pitchAlignment: 'viewport',
-          rotationAlignment: 'viewport',
-          subpixelPositioning: true,
-        })
-          .setLngLat([photo.lon, photo.lat])
-          .addTo(map);
-        for (const photoId of photoIds) markerElements.set(photoId, element);
-        return [{ marker, photoIds }];
-      });
+          onClick: handleClick,
+        };
+        // oxlint-disable-next-line unicorn/prefer-add-event-listener -- each disposable marker owns one handler
+        element.onclick = (event) => mounted.onClick(event);
+        mountedMarkers.set(renderKey, mounted);
+        for (const photoId of photoIds) nextPhotoElements.set(photoId, element);
+      }
+
+      for (const [key, mounted] of mountedMarkers) {
+        if (!nextKeys.has(key)) {
+          mounted.marker.remove();
+          mountedMarkers.delete(key);
+        }
+      }
+      photoMarkerElementsRef.current = nextPhotoElements;
     };
 
-    renderMarkers();
-    map.on('zoomend', renderMarkers);
-    map.on('resize', renderMarkers);
+    reconcileMarkersRef.current = reconcileMarkers;
+    reconcileMarkers();
+    map.on('moveend', reconcileMarkers);
+    map.on('resize', reconcileMarkers);
 
     return () => {
-      map.off('zoomend', renderMarkers);
-      map.off('resize', renderMarkers);
-      clearRenderedMarkers();
+      reconcileMarkersRef.current = null;
+      map.off('moveend', reconcileMarkers);
+      map.off('resize', reconcileMarkers);
+      clearMountedMarkers();
     };
-  }, [activitiesByDate, mapReady, photoMarkerElements, photos, selectedDayDate]);
+  }, [activitiesByDate, mapReady, photoTierSets]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -1303,21 +1455,25 @@ export function App() {
     () => (selectedDayDate ? photos.filter((photo) => photo.capture_date === selectedDayDate) : []),
     [photos, selectedDayDate],
   );
-  const calendarDaySequence: CalendarDay[] = [
-    ...activities.map((activity) => ({
-      date: activity.date,
-      activity,
-      restDay: null,
-      title: activity.title,
-    })),
-    ...Object.entries(restDayLocations).map(([date, location]) => ({
-      date,
-      activity: null,
-      restDay: { date, location },
-      title: location,
-    })),
-    // oxlint-disable-next-line unicorn/no-array-sort -- this is a fresh local sequence.
-  ].sort((first, second) => first.date.localeCompare(second.date));
+  const calendarDaySequence = useMemo<CalendarDay[]>(
+    () =>
+      [
+        ...activities.map((activity) => ({
+          date: activity.date,
+          activity,
+          restDay: null,
+          title: activity.title,
+        })),
+        ...Object.entries(restDayLocations).map(([date, location]) => ({
+          date,
+          activity: null,
+          restDay: { date, location },
+          title: location,
+        })),
+        // oxlint-disable-next-line unicorn/no-array-sort -- this is a fresh local sequence.
+      ].sort((first, second) => first.date.localeCompare(second.date)),
+    [activities],
+  );
   const selectedDayIndex = selectedActivity
     ? calendarDaySequence.findIndex((day) => day.activity?.activity_id === selectedActivity.activity_id)
     : selectedRestDay
@@ -1359,7 +1515,6 @@ export function App() {
           ref={mapContainer}
           aria-label="Interactive 3D map of the recorded bicycle journey from Cape Sata to Cape Soya in Japan"
         />
-        <PaperGrain aria-hidden="true" />
 
         {!selectedDayDate && (
           <StoryPanel aria-live="polite">
@@ -1406,9 +1561,7 @@ export function App() {
         onNavigate={openCalendarDay}
         onSpotlightClose={() => setSpotlightPhotoId(null)}
         onPhotoMarkerHighlightChange={setHighlightedPhotoMarker}
-        onElevationLocationChange={(coordinate) => {
-          if (mapRef.current) setElevationLocation(mapRef.current, coordinate);
-        }}
+        onElevationLocationChange={scheduleElevationLocation}
       />
     </>
   );
